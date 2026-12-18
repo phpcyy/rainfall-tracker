@@ -495,8 +495,16 @@
 
       <div class="chart-card" style="margin-bottom:0;">
         <div class="chart-head">
-          <div class="chart-title">降雨等级天数分布</div>
-          <div class="chart-hint">中国气象局 24h 降雨分级标准</div>
+          <div>
+            <div class="chart-title">降雨等级天数分布</div>
+            <div class="chart-hint">中国气象局 24h 降雨分级标准</div>
+          </div>
+          <select id="levelCitySelect" onchange="renderLevelChart()">
+            <option value="__ALL__">全部城市汇总</option>
+            <option value="xuchang">许昌市</option>
+            <option value="xiangcheng">襄城县</option>
+            <option value="minhang">闵行区</option>
+          </select>
         </div>
         <div id="levelChart" class="chart-box-sm"></div>
       </div>
@@ -951,44 +959,70 @@
         }],
       }, true);
 
-      // Level Distribution Bar
+      // Level Distribution Pie
+      renderLevelChart(dates);
+    }
+
+    function renderLevelChart(datesArg) {
+      const dates = datesArg || getFilteredDates();
       const levelChart = getChart("levelChart");
+      const selectedCity = document.getElementById("levelCitySelect").value;
+      const targetCities = selectedCity === "__ALL__"
+        ? CITY_ORDER.filter(c => activeCities.has(c))
+        : [selectedCity];
+
+      const levelColors = {
+        "无雨": "#64748b",
+        "小雨": "#38bdf8",
+        "中雨": "#34d399",
+        "大雨": "#fbbf24",
+        "暴雨+": "#f87171",
+      };
       const compactLevels = ["无雨", "小雨", "中雨", "大雨", "暴雨+"];
-      const levelSeries = CITY_ORDER.filter(c => activeCities.has(c)).map(cityKey => {
-        const counts = { "无雨": 0, "小雨": 0, "中雨": 0, "大雨": 0, "暴雨+": 0 };
+      const counts = { "无雨": 0, "小雨": 0, "中雨": 0, "大雨": 0, "暴雨+": 0 };
+
+      targetCities.forEach(cityKey => {
         dates.forEach(d => {
           const lv = rawData.records?.[d]?.[cityKey]?.level;
           if (!lv) return;
           if (lv === "暴雨" || lv === "大暴雨" || lv === "特大暴雨") counts["暴雨+"] += 1;
           else if (counts[lv] !== undefined) counts[lv] += 1;
         });
-        return {
-          name: CITY_META[cityKey].name,
-          type: "bar",
-          barMaxWidth: 20,
-          itemStyle: { color: CITY_META[cityKey].color, borderRadius: [4, 4, 0, 0] },
-          data: compactLevels.map(l => counts[l]),
-        };
       });
 
+      const pieData = compactLevels
+        .filter(l => counts[l] > 0)
+        .map(l => ({
+          name: l,
+          value: counts[l],
+          itemStyle: { color: levelColors[l] },
+        }));
+
+      const hasData = pieData.length > 0;
       levelChart.setOption({
         backgroundColor: "transparent",
-        tooltip: { trigger: "axis", axisPointer: { type: "shadow" } },
+        tooltip: {
+          trigger: "item",
+          backgroundColor: "#0f172a",
+          borderColor: "#334155",
+          textStyle: { color: "#f1f5f9" },
+          formatter: "{b}: <b>{c} 天</b> ({d}%)",
+        },
         legend: { bottom: 0, textStyle: { color: "#cbd5e1" } },
-        grid: { left: 36, right: 16, top: 20, bottom: 44 },
-        xAxis: {
-          type: "category",
-          data: compactLevels,
-          axisLine: { lineStyle: { color: "#475569" } },
-          axisLabel: { color: "#94a3b8" },
+        title: hasData ? undefined : {
+          text: "所选区间暂无数据",
+          left: "center",
+          top: "center",
+          textStyle: { color: "#64748b", fontSize: 14, fontWeight: 500 },
         },
-        yAxis: {
-          type: "value",
-          minInterval: 1,
-          splitLine: { lineStyle: { color: "#263449" } },
-          axisLabel: { color: "#94a3b8" },
-        },
-        series: levelSeries,
+        series: [{
+          type: "pie",
+          radius: ["45%", "72%"],
+          center: ["50%", "44%"],
+          avoidLabelOverlap: true,
+          label: { color: "#e2e8f0", formatter: "{b}\n{c}天 ({d}%)" },
+          data: pieData,
+        }],
       }, true);
     }
 
@@ -1025,19 +1059,24 @@
         });
         return {
           name: CITY_META[cityKey].name,
-          type: "line",
-          smooth: 0.25,
-          symbolSize: 6,
-          lineStyle: { width: 2.5, color: CITY_META[cityKey].color },
-          itemStyle: { color: CITY_META[cityKey].color },
-          areaStyle: { opacity: 0.12, color: CITY_META[cityKey].color },
+          type: "bar",
+          barGap: "10%",
+          barCategoryGap: "22%",
+          barMaxWidth: 16,
+          itemStyle: { color: CITY_META[cityKey].color, borderRadius: [3, 3, 0, 0] },
           data: vals.map(v => Number(v.toFixed(2))),
         };
       });
 
       chart.setOption({
         backgroundColor: "transparent",
-        tooltip: { trigger: "axis" },
+        tooltip: {
+          trigger: "axis",
+          axisPointer: { type: "shadow" },
+          backgroundColor: "#0f172a",
+          borderColor: "#334155",
+          textStyle: { color: "#f1f5f9" },
+        },
         legend: { top: 0, textStyle: { color: "#cbd5e1" } },
         grid: { left: 46, right: 20, top: 40, bottom: 32 },
         xAxis: {

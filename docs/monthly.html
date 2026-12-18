@@ -296,6 +296,11 @@
     th { color: var(--muted); font-weight: 600; background: rgba(15, 23, 42, 0.5); }
     tr:hover td { background: rgba(56, 189, 248, 0.05); }
     tr.month-row-active td { background: rgba(56, 189, 248, 0.12); }
+    tr.summary-row td {
+      background: rgba(56, 189, 248, 0.09);
+      border-top: 1px solid rgba(56, 189, 248, 0.35);
+      border-bottom: 2px solid rgba(56, 189, 248, 0.35);
+    }
     tr.clickable { cursor: pointer; }
 
     .badge {
@@ -770,11 +775,67 @@
       });
     }
 
+    function aggregateYear(year) {
+      const months = getMonthsForYear(year);
+      const summary = {};
+      CITY_ORDER.forEach(cityKey => {
+        let total = 0;
+        let rainDays = 0;
+        let daysCount = 0;
+        let monthsCount = 0;
+        let maxDayVal = 0;
+        let maxDayDate = "-";
+
+        months.forEach(ym => {
+          const m = aggregateMonth(ym)[cityKey];
+          if (!m.days_count) return;
+          monthsCount += 1;
+          total += m.total_mm;
+          rainDays += m.rain_days;
+          daysCount += m.days_count;
+          if (m.max_day_mm >= maxDayVal && m.max_day_mm > 0) {
+            maxDayVal = m.max_day_mm;
+            maxDayDate = m.max_day_date;
+          }
+        });
+
+        summary[cityKey] = {
+          total_mm: Number(total.toFixed(1)),
+          avg_month_mm: monthsCount ? Number((total / monthsCount).toFixed(1)) : 0,
+          rain_days: rainDays,
+          days_count: daysCount,
+          months_count: monthsCount,
+          max_day_mm: Number(maxDayVal.toFixed(1)),
+          max_day_date: maxDayDate,
+        };
+      });
+      return summary;
+    }
+
     function renderMonthlySummaryTable() {
       const months = [...getMonthsForYear(selectedYear)].reverse();
       document.getElementById("monthlySummaryTitle").textContent = `${selectedYear} 年月度汇总表`;
       const tbody = document.getElementById("monthlySummaryBody");
       tbody.innerHTML = "";
+
+      // Year total summary row at top
+      const yearAgg = aggregateYear(selectedYear);
+      const totalTr = document.createElement("tr");
+      totalTr.className = "summary-row";
+      let totalHtml = `<td style="font-weight:800;color:var(--accent);">${selectedYear} 全年合计 <span class="badge lv-light">${months.length}个月</span></td>`;
+      CITY_ORDER.forEach(cityKey => {
+        const s = yearAgg[cityKey];
+        if (!s.days_count) {
+          totalHtml += `<td class="muted-sm">-</td>`;
+        } else {
+          totalHtml += `<td>
+            <b style="color:var(--text);">${s.total_mm.toFixed(1)} mm</b>
+            <span class="muted-sm">月均 ${s.avg_month_mm.toFixed(1)}mm · ${s.rain_days}/${s.days_count}天 · 峰值 ${s.max_day_mm}mm</span>
+          </td>`;
+        }
+      });
+      totalTr.innerHTML = totalHtml;
+      tbody.appendChild(totalTr);
 
       months.forEach(ym => {
         const agg = aggregateMonth(ym);
@@ -934,6 +995,13 @@
           a.minhang.total_mm, a.minhang.rain_days,
         ]);
       });
+      const y = aggregateYear(selectedYear);
+      rows.push([
+        `${selectedYear} 全年合计`,
+        y.xuchang.total_mm, y.xuchang.rain_days,
+        y.xiangcheng.total_mm, y.xiangcheng.rain_days,
+        y.minhang.total_mm, y.minhang.rain_days,
+      ]);
       downloadCSV(`rainfall_monthly_${selectedYear}.csv`, rows);
     }
 

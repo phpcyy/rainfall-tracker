@@ -2,14 +2,17 @@
 """Unit tests for fetch_rainfall.py."""
 
 import unittest
+from datetime import datetime
 from cryptography.exceptions import InvalidTag
 from scripts.fetch_rainfall import (
+    CST,
     build_daily_summary,
     classify_rainfall,
     decrypt_json_bundle,
     encrypt_json_bundle,
     merge_hourly_store,
     parse_hourly_observations,
+    parse_open_meteo_observations,
 )
 
 
@@ -101,6 +104,34 @@ class TestRainfallParser(unittest.TestCase):
         self.assertEqual(restored, sample)
         with self.assertRaises(InvalidTag):
             decrypt_json_bundle(bundle, "wrong-pass")
+
+    def test_open_meteo_parsing_and_priority(self):
+        payload = {
+            "hourly": {
+                "time": ["2027-01-01T08:00", "2027-01-01T09:00", "2027-01-01T10:00"],
+                "precipitation": [0.0, 1.4, 5.0],
+                "temperature_2m": [2.0, 3.1, 4.0],
+                "relative_humidity_2m": [60, 65, 70],
+            }
+        }
+        now_cst = datetime(2027, 1, 1, 9, 30, tzinfo=CST)
+        obs = parse_open_meteo_observations(payload, now_cst)
+        # Future hour 10:00 must be excluded
+        self.assertEqual([o["timestamp"] for o in obs], ["2027-01-01 08:00", "2027-01-01 09:00"])
+        self.assertEqual(obs[1]["rainfall_mm"], 1.4)
+
+        # Primary China Weather value must not be overwritten by Open-Meteo fallback
+        store = {
+            "xuchang": {
+                "2027-01-01 09:00": {
+                    "rainfall_mm": 2.0,
+                    "source_od0": "202701010900",
+                }
+            }
+        }
+        merge_hourly_store(store, "xuchang", obs, "t1")
+        self.assertEqual(store["xuchang"]["2027-01-01 09:00"]["rainfall_mm"], 2.0)
+        self.assertEqual(store["xuchang"]["2027-01-01 08:00"]["rainfall_mm"], 0.0)
 
     def test_classify_rainfall(self):
         self.assertEqual(classify_rainfall(0), "无雨")

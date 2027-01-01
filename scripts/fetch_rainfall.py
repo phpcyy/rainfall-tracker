@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
-"""Fetch 24h hourly rainfall data from China Weather (weather.com.cn)
-for Xuchang, Xiangcheng, and Minhang, deduplicate hourly observations,
-aggregate daily summaries, and persist ONLY AES-256-GCM encrypted bundles
-(data/hourly.enc.json and docs/data.enc.json) so no plaintext data is stored
-in the repository.
+"""Fetch 24h hourly rainfall data for Xuchang, Xiangcheng, and Minhang.
+
+Primary source: China Weather (weather.com.cn) `observe24h_data`.
+Automatic fallback: Open-Meteo hourly precipitation API (used automatically
+when China Weather returns HTTP 403 / network error from overseas runners).
+
+All historical and dashboard data are stored ONLY as AES-256-GCM encrypted
+bundles (data/hourly.enc.json and docs/data.enc.json).
 """
 
 from __future__ import annotations
@@ -14,6 +17,7 @@ import os
 import re
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -31,13 +35,32 @@ DOCS_DIR = ROOT_DIR / "docs"
 HOURLY_ENC_FILE = DATA_DIR / "hourly.enc.json"
 DAILY_ENC_FILE = DOCS_DIR / "data.enc.json"
 
-CITIES: dict[str, dict[str, str]] = {
-    "xuchang": {"name": "许昌市", "province": "河南", "code": "101180401"},
-    "xiangcheng": {"name": "襄城县", "province": "河南", "code": "101180403"},
-    "minhang": {"name": "闵行区", "province": "上海", "code": "101020200"},
+CITIES: dict[str, dict[str, Any]] = {
+    "xuchang": {
+        "name": "许昌市",
+        "province": "河南",
+        "code": "101180401",
+        "lat": 34.0355,
+        "lon": 113.8526,
+    },
+    "xiangcheng": {
+        "name": "襄城县",
+        "province": "河南",
+        "code": "101180403",
+        "lat": 33.8559,
+        "lon": 113.4819,
+    },
+    "minhang": {
+        "name": "闵行区",
+        "province": "上海",
+        "code": "101020200",
+        "lat": 31.1128,
+        "lon": 121.3817,
+    },
 }
 
 WEATHER_URL_TEMPLATE = "https://www.weather.com.cn/weather1d/{code}.shtml"
+OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
 USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
     "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -79,28 +102,41 @@ def parse_float(value: Any) -> float | None:
     return num
 
 
-def fetch_html(url: str, retries: int = 3, timeout: int = 20) -> str:
-    """Fetch HTML page with retry and UTF-8 decoding."""
+def fetch_url(url: str, headers: dict[str, str], retries: int = 3, timeout: int = 20) -> str:
+    """Fetch URL with retry and UTF-8 decoding. Fail fast on HTTP 403."""
     last_err: Exception | None = None
     for attempt in range(1, retries + 1):
         try:
-            req = urllib.request.Request(
-                url,
-                headers={
-                    "User-Agent": USER_AGENT,
-                    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                    "Accept-Language": "zh-CN,zh;q=0.9",
-                    "Referer": "https://www.weather.com.cn/",
-                },
-            )
+            req = urllib.request.Request(url, headers=headers)
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 raw = resp.read()
                 return raw.decode("utf-8", errors="replace")
+        except urllib.error.HTTPError as exc:
+            last_err = exc
+            if exc.code == 403:
+                break
+            if attempt < retries:
+                time.sleep(2 * attempt)
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             last_err = exc
             if attempt < retries:
                 time.sleep(2 * attempt)
-    raise RuntimeError(f"Failed to fetch {url} after {retries} attempts: {last_err}")
+    raise RuntimeError(f"Failed to fetch {url}: {last_err}")
+
+
+def fetch_html(url: str, retries: int = 3, timeout: int = 20) -> str:
+    """Fetch China Weather HTML page."""
+    return fetch_url(
+        url,
+        headers={
+            "User-Agent": USER_AGENT,
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "zh-CN,zh;q=0.9",
+            "Referer": "https://www.weather.com.cn/",
+        },
+        retries=retries,
+        timeout=timeout,
+    )
 
 
 def extract_observe24h_data(html: str) -> dict[str, Any]:
@@ -171,6 +207,80 @@ def parse_hourly_observations(payload: dict[str, Any]) -> list[dict[str, Any]]:
     return observations
 
 
+def parse_open_meteo_observations(
+    payload: dict[str, Any],
+    now_cst: datetime,
+) -> list[dict[str, Any]]:
+    """Convert Open-Meteo hourly JSON into timestamped hourly observation dicts up to now_cst."""
+    hourly = payload.get("hourly")
+    if not isinstance(hourly, dict):
+        raise ValueError("Missing 'hourly' object in Open-Meteo response")
+
+    times = hourly.get("time") or []
+    precip_list = hourly.get("precipitation") or []
+    temp_list = hourly.get("temperature_2m") or []
+    hum_list = hourly.get("relative_humidity_2m") or []
+
+    cutoff = now_cst.replace(minute=0, second=0, microsecond=0)
+    observations: list[dict[str, Any]] = []
+
+    for idx, ts_str in enumerate(times):
+        try:
+            dt = datetime.strptime(ts_str, "%Y-%m-%dT%H:%M").replace(tzinfo=CST)
+        except ValueError:
+            continue
+        if dt > cutoff:
+            continue
+
+        rainfall = parse_float(precip_list[idx]) if idx < len(precip_list) else None
+        if rainfall is not None and rainfall < 0:
+            rainfall = None
+        temp = parse_float(temp_list[idx]) if idx < len(temp_list) else None
+        humidity = parse_float(hum_list[idx]) if idx < len(hum_list) else None
+
+        observations.append(
+            {
+                "timestamp": dt.strftime("%Y-%m-%d %H:00"),
+                "date": dt.strftime("%Y-%m-%d"),
+                "hour": dt.hour,
+                "rainfall_mm": round(rainfall, 2) if rainfall is not None else None,
+                "temp_c": round(temp, 1) if temp is not None else None,
+                "humidity_pct": round(humidity, 1) if humidity is not None else None,
+                "wind_dir": "",
+                "wind_scale": "",
+                "source_od0": "open-meteo",
+            }
+        )
+
+    return observations
+
+
+def fetch_open_meteo_city(
+    meta: dict[str, Any],
+    now_cst: datetime,
+    past_days: int = 2,
+) -> list[dict[str, Any]]:
+    """Fetch past hourly precipitation from Open-Meteo for one city."""
+    params = urllib.parse.urlencode(
+        {
+            "latitude": meta["lat"],
+            "longitude": meta["lon"],
+            "hourly": "precipitation,temperature_2m,relative_humidity_2m",
+            "past_days": past_days,
+            "forecast_days": 1,
+            "timezone": "Asia/Shanghai",
+        }
+    )
+    raw = fetch_url(
+        f"{OPEN_METEO_URL}?{params}",
+        headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
+        retries=3,
+        timeout=20,
+    )
+    payload = json.loads(raw)
+    return parse_open_meteo_observations(payload, now_cst)
+
+
 def _derive_key(password: str, salt: bytes, iterations: int) -> bytes:
     kdf = PBKDF2HMAC(
         algorithm=hashes.SHA256(),
@@ -232,19 +342,31 @@ def merge_hourly_store(
     observations: list[dict[str, Any]],
     fetched_at: str,
 ) -> int:
-    """Merge new hourly observations into store without losing valid historical data."""
+    """Merge new hourly observations into store without losing valid historical data.
+
+    China Weather observations take priority over Open-Meteo fallback observations.
+    """
     city_store = store.setdefault(city_key, {})
     changed = 0
     for obs in observations:
         ts = obs["timestamp"]
         existing = city_store.get(ts)
         if existing is not None:
-            if obs["rainfall_mm"] is None and existing.get("rainfall_mm") is not None:
+            existing_has_rain = existing.get("rainfall_mm") is not None
+            existing_is_fallback = existing.get("source_od0") == "open-meteo"
+            new_is_fallback = obs.get("source_od0") == "open-meteo"
+
+            # Never overwrite valid rainfall with None
+            if obs["rainfall_mm"] is None and existing_has_rain:
+                continue
+            # Never overwrite primary China Weather observation with Open-Meteo fallback
+            if existing_has_rain and not existing_is_fallback and new_is_fallback:
                 continue
             if (
                 existing.get("rainfall_mm") == obs["rainfall_mm"]
                 and existing.get("temp_c") == obs["temp_c"]
                 and existing.get("humidity_pct") == obs["humidity_pct"]
+                and existing.get("source_od0") == obs.get("source_od0")
             ):
                 continue
 
@@ -296,7 +418,10 @@ def build_daily_summary(
     return {
         "updated_at": updated_at,
         "timezone": "Asia/Shanghai",
-        "cities": CITIES,
+        "cities": {
+            k: {"name": v["name"], "province": v["province"], "code": v["code"]}
+            for k, v in CITIES.items()
+        },
         "dates": sorted_dates,
         "records": {d: records[d] for d in sorted_dates},
     }
@@ -309,6 +434,9 @@ def main() -> int:
             "DATA_ENCRYPT_PASSWORD environment variable is required to encrypt/decrypt rainfall data."
         )
 
+    past_days = int(os.environ.get("OPEN_METEO_PAST_DAYS", "2"))
+    force_open_meteo = os.environ.get("FORCE_OPEN_METEO", "").strip() == "1"
+
     now_cst = datetime.now(CST)
     fetched_at = now_cst.strftime("%Y-%m-%d %H:%M:%S+08:00")
 
@@ -319,25 +447,42 @@ def main() -> int:
     errors: list[str] = []
 
     for city_key, meta in CITIES.items():
-        url = WEATHER_URL_TEMPLATE.format(code=meta["code"])
-        try:
-            html = fetch_html(url)
-            payload = extract_observe24h_data(html)
-            od1 = payload.get("od", {}).get("od1", "")
-            observations = parse_hourly_observations(payload)
-            changed = merge_hourly_store(hourly_store, city_key, observations, fetched_at)
-            total_changes += changed
-            print(
-                f"[OK] {meta['name']} ({meta['code']}, od1={od1}): "
-                f"parsed {len(observations)} hourly points, {changed} updated"
-            )
-        except Exception as exc:
-            err_msg = f"[ERROR] {meta['name']} ({meta['code']}): {exc}"
-            print(err_msg)
-            errors.append(err_msg)
+        observations: list[dict[str, Any]] | None = None
+        source_label = ""
+
+        if not force_open_meteo:
+            url = WEATHER_URL_TEMPLATE.format(code=meta["code"])
+            try:
+                html = fetch_html(url)
+                payload = extract_observe24h_data(html)
+                od1 = payload.get("od", {}).get("od1", "")
+                observations = parse_hourly_observations(payload)
+                source_label = f"weather.com.cn (od1={od1})"
+            except Exception as exc:
+                print(
+                    f"[WARN] {meta['name']} ({meta['code']}) primary source failed ({exc}); "
+                    f"falling back to Open-Meteo..."
+                )
+
+        if observations is None:
+            try:
+                observations = fetch_open_meteo_city(meta, now_cst, past_days=past_days)
+                source_label = f"open-meteo (past_days={past_days})"
+            except Exception as exc:
+                err_msg = f"[ERROR] {meta['name']} ({meta['code']}): fallback also failed: {exc}"
+                print(err_msg)
+                errors.append(err_msg)
+                continue
+
+        changed = merge_hourly_store(hourly_store, city_key, observations, fetched_at)
+        total_changes += changed
+        print(
+            f"[OK] {meta['name']} ({meta['code']}) via {source_label}: "
+            f"parsed {len(observations)} hourly points, {changed} updated"
+        )
 
     if len(errors) == len(CITIES):
-        raise SystemExit("All cities failed to fetch.")
+        raise SystemExit("All cities failed to fetch from both primary and fallback sources.")
 
     daily_data = build_daily_summary(hourly_store, fetched_at)
 

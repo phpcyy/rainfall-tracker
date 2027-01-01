@@ -61,11 +61,7 @@ CITIES: dict[str, dict[str, Any]] = {
 
 WEATHER_URL_TEMPLATE = "https://www.weather.com.cn/weather1d/{code}.shtml"
 OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
-USER_AGENT = (
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) "
-    "Chrome/124.0.0.0 Safari/537.36"
-)
+USER_AGENT = "Mozilla/5.0"
 PBKDF2_ITERATIONS = 200_000
 
 
@@ -130,9 +126,7 @@ def fetch_html(url: str, retries: int = 3, timeout: int = 20) -> str:
         url,
         headers={
             "User-Agent": USER_AGENT,
-            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
             "Accept-Language": "zh-CN,zh;q=0.9",
-            "Referer": "https://www.weather.com.cn/",
         },
         retries=retries,
         timeout=timeout,
